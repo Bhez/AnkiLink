@@ -1,0 +1,10 @@
+{
+  "name": "ankilink",
+  "version": "1.0.0",
+  "description": "AI-powered Chinese vocabulary Telegram bot for Anki.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "22.x"
+  }
+}

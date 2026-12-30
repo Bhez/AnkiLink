@@ -1,7 +1,7 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 
 // ============================================================
-// ANKILINK V1.4
+// ANKILINK V1.5
 // ============================================================
 
 const env = (name) => process.env[name]?.trim() || "";
@@ -320,9 +320,6 @@ function keyboard(card, expanded = false) {
 
 // ============================================================
 // NOTE DISPLAY FORMATTING
-//
-// Indicator labels are italicized.
-// Legacy context indicators are hidden.
 // ============================================================
 
 function formatPreviewNote(note) {
@@ -556,6 +553,100 @@ const CARD_RULES = [
 ].join("\n");
 
 // ============================================================
+// GEMINI AUTOMATIC RETRY
+//
+// Maximum of three attempts:
+// Initial request
+// Retry 1 after 2 seconds
+// Retry 2 after 5 seconds
+//
+// All attempts share a 45-second time budget.
+// ============================================================
+
+const GEMINI_RETRY_DELAYS = [2000, 5000];
+const GEMINI_TOTAL_TIMEOUT = 45000;
+const GEMINI_MIN_RETRY_TIME = 5000;
+
+function isGeminiTemporaryError(error) {
+  return (
+    error instanceof ServiceError &&
+    error.service === "Gemini" &&
+    (
+      [500, 502, 503, 504].includes(error.status) ||
+      error.status === "network/timeout"
+    )
+  );
+}
+
+function geminiFailureMessage(error, fallback) {
+  if (
+    error instanceof ServiceError &&
+    error.service === "Gemini" &&
+    error.status === 429
+  ) {
+    return "The AI usage limit has been reached. Please try again later.";
+  }
+
+  if (isGeminiTemporaryError(error)) {
+    return "⚠️ Gemini is temporarily unavailable. Please try again shortly.";
+  }
+
+  return fallback;
+}
+
+async function fetchGeminiWithRetry(url, options) {
+  const deadline =
+    Date.now() + GEMINI_TOTAL_TIMEOUT;
+
+  for (let attempt = 0; ; attempt++) {
+    const remaining = deadline - Date.now();
+
+    if (remaining <= 0) {
+      throw new ServiceError(
+        "Gemini",
+        "network/timeout"
+      );
+    }
+
+    try {
+      return await fetchJson(
+        url,
+        options,
+        "Gemini",
+        remaining
+      );
+    } catch (error) {
+      const delay = GEMINI_RETRY_DELAYS[attempt];
+
+      if (
+        !isGeminiTemporaryError(error) ||
+        delay === undefined ||
+        deadline - Date.now() <
+          delay + GEMINI_MIN_RETRY_TIME
+      ) {
+        throw error;
+      }
+
+      console.warn(
+        "AnkiLink: Gemini temporary failure (" +
+          error.status +
+          "), retry " +
+          (attempt + 1) +
+          "/" +
+          GEMINI_RETRY_DELAYS.length +
+          " in " +
+          delay +
+          " ms"
+      );
+
+      await new Promise(
+        (resolve) => setTimeout(resolve, delay)
+      );
+    }
+  }
+}
+
+// ============================================================
 // GEMINI API
 // ============================================================
 
@@ -569,7 +660,7 @@ async function gemini(parts, fields, rules) {
     throw new Error("Invalid model configuration");
   }
 
-  const response = await fetchJson(
+  const response = await fetchGeminiWithRetry(
     "https://generativelanguage.googleapis.com/v1beta/models/" +
       model +
       ":generateContent",
@@ -594,9 +685,7 @@ async function gemini(parts, fields, rules) {
           responseJsonSchema: schema(fields),
         },
       }),
-    },
-    "Gemini",
-    45000
+    }
   );
 
   const candidate = response?.candidates?.[0];
@@ -685,14 +774,6 @@ function enumIndicator(value, values) {
 
 // ============================================================
 // NOTE FORMATTING
-//
-// Notes contain only:
-// HSK Level
-// Frequency
-// Register
-// Linguistic and structural note
-//
-// All notes are excluded from CSV exports.
 // ============================================================
 
 function formatNote(raw, linguisticNote) {
@@ -971,8 +1052,6 @@ async function remix(card) {
     throw new Error("Repeated example");
   }
 
-  // Reject examples longer than the previous one.
-
   const newHanzi =
     (result.example_cn.match(/\p{Script=Han}/gu) || [])
       .length;
@@ -1020,11 +1099,10 @@ async function handleInput(update, message) {
   } catch (error) {
     logError(error);
 
-    const msg =
-      error instanceof ServiceError &&
-      error.status === 429
-        ? "The AI usage limit has been reached. Please try again later."
-        : "Could not generate a flashcard. Please try again with a clear Chinese term.";
+    const msg = geminiFailureMessage(
+      error,
+      "Could not generate a flashcard. Please try again with a clear Chinese term."
+    );
 
     await send(chatId, msg);
     return;
@@ -1160,7 +1238,10 @@ async function handleCallback(query) {
 
       await send(
         chatId,
-        "Could not remix the example. Your draft is unchanged."
+        geminiFailureMessage(
+          error,
+          "Could not remix the example."
+        ) + " Your draft is unchanged."
       );
 
       return;

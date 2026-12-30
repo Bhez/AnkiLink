@@ -1,8 +1,7 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 
 // ============================================================
-// ANKILINK V1.2
-// Environment configuration
+// ANKILINK V1.3
 // ============================================================
 
 const env = (name) => process.env[name]?.trim() || "";
@@ -262,22 +261,24 @@ async function updateCard(card, changes) {
 
 // ============================================================
 // INLINE KEYBOARD
+//
+// Row 1: Add | Discard
+// Row 2: Remix | More/Less
 // ============================================================
 
 function keyboard(card, expanded = false) {
-  // Expanding More does not modify the database
-  // or consume an additional AI request.
-
   if (card.status === "discarded") {
     return { inline_keyboard: [] };
   }
 
   const id = card.id + ":" + card.revision;
   const actionId = id + (expanded ? ":open" : "");
-  const buttons = [];
+
+  const rows = [];
+  const secondary = [];
 
   if (card.status === "draft") {
-    buttons.push(
+    rows.push([
       {
         text: "✅ Add",
         callback_data: "add:" + actionId,
@@ -286,33 +287,72 @@ function keyboard(card, expanded = false) {
         text: "🗑 Discard",
         callback_data: "discard:" + actionId,
       },
-      {
-        text: "🔄 Remix",
-        callback_data: "remix:" + actionId,
-      }
-    );
+    ]);
+
+    secondary.push({
+      text: "🔄 Remix",
+      callback_data: "remix:" + actionId,
+    });
   }
 
-  // Learning information remains accessible
-  // after approval and export.
-
   if (card.note) {
-    buttons.push(
+    secondary.push(
       expanded
         ? {
             text: "🔼 Less",
             callback_data: "less:" + id,
           }
         : {
-            text: "ℹ️ More",
+            text: "🔽 More",
             callback_data: "more:" + id,
           }
     );
   }
 
+  if (secondary.length) {
+    rows.push(secondary);
+  }
+
   return {
-    inline_keyboard: buttons.length ? [buttons] : [],
+    inline_keyboard: rows,
   };
+}
+
+// ============================================================
+// NOTE DISPLAY FORMATTING
+//
+// Indicator labels are italicized.
+// Context values are italicized as well.
+// Stored database text remains unchanged.
+// ============================================================
+
+function formatPreviewNote(note) {
+  return String(note ?? "")
+    .split("\n")
+    .map((line) => {
+      const match =
+        /^(HSK Level|Frequency|Main Context|Technology|Register):\s*(.*)$/i.exec(
+          line
+        );
+
+      if (!match) {
+        return escapeHtml(line);
+      }
+
+      const label =
+        "<i>" + escapeHtml(match[1]) + ":</i>";
+
+      const value = escapeHtml(match[2]);
+
+      return (
+        label +
+        " " +
+        (/^Main Context$/i.test(match[1])
+          ? "<i>" + value + "</i>"
+          : value)
+      );
+    })
+    .join("\n");
 }
 
 // ============================================================
@@ -338,7 +378,7 @@ export function preview(card, expanded = false) {
     e(card.example_cn),
     e(card.example_en),
     ...(expanded && card.note && card.status !== "discarded"
-      ? ["", "<b>NOTE</b>", e(card.note)]
+      ? ["", "<b>NOTE</b>", formatPreviewNote(card.note)]
       : []),
     ...(state ? ["", state] : []),
   ].join("\n");
@@ -670,11 +710,6 @@ function contextIndicator(value) {
 
 // ============================================================
 // NOTE FORMATTING
-//
-// All indicators and linguistic notes are stored
-// in the existing Supabase "note" column.
-//
-// They are excluded from Anki CSV exports.
 // ============================================================
 
 function formatNote(raw, linguisticNote) {
@@ -886,22 +921,29 @@ async function generateCard(message) {
 }
 
 // ============================================================
-// REMIX
+// REMIX V1.3
 //
-// First remix: a different example, potentially
-// within the same context.
-//
-// Second and subsequent remixes: change context,
-// while preserving natural usage and meaning.
+// Difficulty must remain equal or decrease.
+// Sentence length cannot increase.
+// Change to a more accessible context from the
+// second successful remix onwards.
 // ============================================================
 
 async function remix(card) {
-  const remixNumber = Number(card.revision || 0) + 1;
+  const remixNumber =
+    Number(card.revision || 0) + 1;
+
+  // Maximum permitted Chinese character count.
+  // Punctuation is excluded from the count.
+
+  const maxHanzi =
+    (card.example_cn.match(/\p{Script=Han}/gu) || [])
+      .length;
 
   const contextInstruction =
     remixNumber === 1
-      ? "Generate a different natural example. You may keep the same context if appropriate."
-      : "Use a clearly different context from the previous example. Change the topic, setting, situation or conversational purpose, rather than merely rephrasing the sentence. If the vocabulary is domain-specific, explore a different natural situation within that domain.";
+      ? "Generate a different, simpler example. You may keep the same context if it is already familiar and natural."
+      : "Use a clearly different and more accessible context from the previous example, preferably an everyday situation. If the vocabulary is domain-specific, choose a simpler natural situation within that domain. Do not introduce a more specialized or abstract context merely for variety.";
 
   const raw = await gemini(
     [
@@ -912,6 +954,7 @@ async function remix(card) {
           previous_example_cn: card.example_cn,
           previous_example_en: card.example_en,
           remix_number: remixNumber,
+          max_hanzi_characters: maxHanzi,
         }),
       },
     ],
@@ -923,15 +966,23 @@ async function remix(card) {
 
       "Prioritize idiomatic Mandarin and commonly used collocations.",
 
+      "The learner pressed Remix because the previous example may be too difficult. Make the new sentence easier to understand, or at least no more difficult than the immediately previous example. Never increase difficulty on repeated remixes.",
+
+      "Use fewer or equally many Chinese characters as the previous example, excluding punctuation. The maximum is provided in max_hanzi_characters. Prefer a shorter sentence when possible, but keep a complete natural sentence.",
+
+      "Use common everyday words, simple sentence structures and direct grammar. Prefer one short clause; avoid unnecessary modifiers, subordinate clauses, rare vocabulary, idioms other than the target, and unrelated technical jargon.",
+
+      "Keep the exact target vocabulary and intended meaning; do not simplify away the target itself. If the previous example is already very simple, use an equally short, equally accessible natural alternative.",
+
       "Avoid contrived, unnecessarily unusual or implausible scenarios.",
 
       contextInstruction,
 
-      "Never sacrifice linguistic naturalness just to change the context.",
+      "Naturalness and accessibility take priority over changing context. Do not use a harder sentence to obtain a different context.",
 
       "Chinese characters and punctuation only, no pinyin, Latin letters or Arabic numerals.",
 
-      "Translate the whole example accurately and naturally into English. No level restrictions.",
+      "Translate the whole example accurately into clear, concise, natural English.",
 
       "Do not change the vocabulary or meaning. Do not repeat the previous sentence.",
     ].join("\n")
@@ -941,6 +992,19 @@ async function remix(card) {
 
   if (result.example_cn === card.example_cn) {
     throw new Error("Repeated example");
+  }
+
+  // Reject an AI-generated example if it exceeds
+  // the previous example's Chinese character count.
+
+  const newHanzi =
+    (result.example_cn.match(/\p{Script=Han}/gu) || [])
+      .length;
+
+  if (newHanzi > maxHanzi) {
+    throw new Error(
+      "Remix exceeds previous example length"
+    );
   }
 
   return result;
@@ -1056,7 +1120,7 @@ async function handleCallback(query) {
   await telegram("answerCallbackQuery", {
     callback_query_id: query.id,
     ...(action === "remix"
-      ? { text: "Creating a new example…" }
+      ? { text: "Creating a simpler example…" }
       : {}),
   }).catch(logError);
 
@@ -1067,9 +1131,6 @@ async function handleCallback(query) {
   }
 
   // MORE / LESS
-  //
-  // Read-only actions.
-  // No Gemini request, revision change or status change.
 
   if (action === "more" || action === "less") {
     await editPreview(
@@ -1325,7 +1386,7 @@ async function processUpdate(update) {
 
         "Send a Chinese word, expression or photo. Add a caption to specify which text to extract.",
 
-        "✅ Add saves a card. 🗑 Discard removes it from the queue. 🔄 Remix changes the example. ℹ️ More reveals the HSK estimate, frequency, context, register and language note.",
+        "✅ Add saves a card. 🗑 Discard removes it from the queue. 🔄 Remix offers a simpler example. 🔽 More reveals the HSK estimate, frequency, context, register and language note.",
 
         "/count — Cards ready for export",
 
@@ -1376,7 +1437,6 @@ async function processUpdate(update) {
   }
 
   // Ignore non-Chinese messages.
-  // Reject invalid mixed-language vocabulary inputs.
 
   if (
     !message.photo?.length &&
